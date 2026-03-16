@@ -5,7 +5,7 @@ FROM python:3.11-slim
 
 # System deps for OpenCV, pyttsx3 (espeak), and sound
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgl1-mesa-glx \
+    libgl1 \
     libglib2.0-0 \
     libsm6 \
     libxrender1 \
@@ -25,7 +25,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Download YOLO model at build time so container starts fast
-RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
+# RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')"
 
 # Copy application
 COPY . .

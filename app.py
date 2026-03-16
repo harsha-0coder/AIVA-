@@ -13,14 +13,22 @@ from datetime import datetime
 import numpy as np
 from flask import Flask, render_template, Response
 from flask_socketio import SocketIO
-import speech_recognition as sr
-import pyttsx3
+
 from PIL import Image
 from ultralytics import YOLO
 from google import genai
 from google.genai import types
 
+try:
+    import speech_recognition as sr
+    import pyttsx3
+    AUDIO_AVAILABLE =True
+except Exception:
+    AUDIO_AVAILABLE = False
+    sr = None
+    pyttsx3 = None
 
+IS_CLOUD = os.getenv("K_SERVICE") is not None
 
 GEMINI_API_KEY   = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL     = "models/gemini-flash-latest"
@@ -163,14 +171,23 @@ _tts_queue = queue.Queue()
 
 
 def _tts_worker():
-    engine = pyttsx3.init()
-    engine.setProperty("rate", 160)
+    engine = None 
+    if AUDIO_AVAILABLE and not IS_CLOUD:
+        try:
+            engine = pyttsx3.init()
+            engine.setProperty("rate",160)
+        except Exception:
+            engine = None
+
     while True:
         text = _tts_queue.get()
         if text is None:
             break
-        engine.say(text)
-        engine.runAndWait()
+
+        if engine:
+            engine.say(text)
+            engine.runAndWait()
+
         _tts_queue.task_done()
 
 
@@ -255,18 +272,33 @@ def process_question(question: str):
 
 
 
-_recognizer = sr.Recognizer()
-_recognizer.energy_threshold = 300
-_recognizer.dynamic_energy_threshold = True
-_mic = sr.Microphone(device_index=MIC_DEVICE_INDEX)
+if AUDIO_AVAILABLE and not IS_CLOUD:
+    _recognizer = sr.Recognizer()
+    _recognizer.energy_threshold = 300
+    _recognizer.dynamic_energy_threshold = True
+else:
+    _recognizer = None
 
-log.info("Calibrating microphone ...")
-with _mic as _src:
-    _recognizer.adjust_for_ambient_noise(_src, duration=1.5)
-log.info("Microphone ready.")
+if not IS_CLOUD and AUDIO_AVAILABLE:
+    try:
+        _mic = sr.Microphone(device_index=MIC_DEVICE_INDEX)
+        log.info("Calibrating microphone ...")
+        with _mic as _src:
+            _recognizer.adjust_for_ambient_noise(_src, duration=1.5)
+        log.info("Microphone ready.")
+    except Exception as e:
+        log.warning("Mic not available: %s", e)
+        _mic = None
+else:
+    _mic = None
+    log.info("Microphone disabled in Cloud Run.")
 
 
 def listen_for_question():
+    if _mic is None:
+        speak("Voice input is not available in cloud mode.")
+        return None
+
     speak("Yes, go ahead.", wait=True)
     log_message("system", "Listening for question ...")
     socketio.emit("listening", {"active": True})
@@ -302,6 +334,10 @@ def _handle_ask():
 
 def vision_loop():
     global _last_warn
+
+    if IS_CLOUD:
+        log.info("Vision loop disabled in Cloud Run.")
+        return
 
     cap = cv2.VideoCapture(CAMERA_INDEX)
     if not cap.isOpened():
@@ -405,9 +441,56 @@ def _mjpeg_generator():
             + b"\r\n"
         )
 
+def process_question_cloud(question: str, frame_b64: str = None):
+    _busy.set()
+    try:
+        log_message("user", question)
+        log_message("aiva", "Let me look ...")
+
+        if frame_b64:
+            # Use browser-captured frame
+            import base64
+            frame_bytes = base64.b64decode(frame_b64)
+            try:
+                img_part  = types.Part.from_bytes(
+                    data=frame_bytes, mime_type="image/jpeg"
+                )
+                text_part = types.Part.from_text(
+                    text=f"The user is blind and asks: '{question}'. "
+                         f"Answer clearly using the image."
+                )
+                resp = _gemini.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=[types.Content(
+                        role="user", parts=[img_part, text_part]
+                    )]
+                )
+                answer = resp.text.strip()
+            except Exception as e:
+                answer = f"Sorry, could not analyse image: {e}"
+        else:
+            # No frame — text only answer
+            try:
+                resp = _gemini.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=f"The user is blind and asks: '{question}'. Answer helpfully and briefly."
+                )
+                answer = resp.text.strip()
+            except Exception as e:
+                answer = f"Sorry, could not reach AI: {e}"
+
+        log_message("aiva", answer)
+    finally:
+        _busy.clear()
 
 @app.route("/video_feed")
 def video_feed():
+    if IS_CLOUD:
+        # Return a simple placeholder image on Cloud Run
+        return Response(
+            b"--frame\r\nContent-Type: image/jpeg\r\n\r\n\r\n",
+            mimetype="multipart/x-mixed-replace; boundary=frame",
+        )
     return Response(
         _mjpeg_generator(),
         mimetype="multipart/x-mixed-replace; boundary=frame",
@@ -424,14 +507,49 @@ def on_connect():
     socketio.emit("status", {"ready": True})
 
 
+socketio.on("ask")
 @socketio.on("ask")
-def on_ask(_data=None):
-    if not _busy.is_set():
+def on_ask(data=None):
+    if _busy.is_set():
+        socketio.emit("message",{
+            "role":"system",
+            "text":"Please wait.",
+            "time":datetime.now().strftime("%H:%M:%S")}); return
+
+    question = ""
+    frame_b64 = None
+
+    if data and isinstance(data, dict):
+        question  = data.get("question","").strip()
+        frame_b64 = data.get("frame", None)
+
+    if question:
+        threading.Thread(
+            target=process_question_cloud,
+            args=(question, frame_b64),
+            daemon=True
+        ).start()
+    else:
+        socketio.emit("message",{
+            "role":"system",
+            "text":"Please type your question in the box.",
+            "time":datetime.now().strftime("%H:%M:%S")})
+
+    # Cloud Run — question comes as text from browser
+    if IS_CLOUD and data and data.get("question"):
+        question = data["question"]
+        threading.Thread(
+            target=process_question,
+            args=(question,),
+            name="Question",
+            daemon=True,
+        ).start()
+    elif not IS_CLOUD:
         threading.Thread(target=_handle_ask, name="Question", daemon=True).start()
     else:
         socketio.emit("message", {
             "role": "system",
-            "text": "Please wait — I am still processing.",
+            "text": "Type your question in the box and press Ask.",
             "time": datetime.now().strftime("%H:%M:%S"),
         })
 
@@ -444,22 +562,32 @@ def index():
 
 @app.route("/health")
 def health():
+
     return {"status": "ok"}, 200
 
 
 def _startup():
     time.sleep(2)
-    speak(
-        "AIVA is ready. I will warn you automatically if an obstacle is close. "
-        "Press the Ask button to ask me a question.",
-        wait=True,
-    )
+    if IS_CLOUD:
+        log_message("aiva",
+            "AIVA is ready on Google Cloud. "
+            "Type your question in the box and press Ask AIVA."
+        )
+    else:
+        speak(
+            "AIVA is ready. I will warn you automatically if an obstacle is close. "
+            "Press the Ask button to ask me a question.",
+            wait=True,
+        )
 
 
 if __name__ == "__main__":
     log.info("Starting AIVA Dashboard ...")
 
-    threading.Thread(target=vision_loop, name="Vision",  daemon=True).start()
+    if not IS_CLOUD:
+        threading.Thread(target=vision_loop, name="Vision", daemon=True).start()
+
+
     threading.Thread(target=_startup,    name="Greeting", daemon=True).start()
 
     # Use threading mode — no eventlet needed, works on Windows Python 3.12
